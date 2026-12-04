@@ -1,4 +1,6 @@
-import { ChevronRight } from "@langfuse/icons";
+import { ChevronRight, Split } from "@langfuse/icons";
+import { LakeraMark } from "@langfuse/icons/brand";
+import { SiOpenai } from "@langfuse/icons/si";
 
 import { Dialog } from "@/src/components/design-system/Dialog/Dialog";
 import { Tabs } from "@/src/components/design-system/Tabs/Tabs";
@@ -6,7 +8,7 @@ import {
   GATEWAY_GUARDRAIL_TEMPLATES,
   type GatewayGuardrailTemplate,
   type GatewayGuardrailTemplatePreview,
-} from "@/src/features/ai-gateway/components/GatewayGuardrailDialogController/constants/gatewayGuardrailTemplates";
+} from "@/src/features/ai-gateway/constants/gatewayGuardrailTemplates";
 import { cn } from "@/src/utils/tailwind";
 
 import styles from "./GatewayGuardrailTemplateGallery.module.css";
@@ -68,7 +70,7 @@ export function GatewayGuardrailTemplateGallery({
             {/* Hidden sizer keeps modal height constant when switching tabs. */}
             <div
               aria-hidden="true"
-              className="pointer-events-none invisible col-start-1 row-start-1 grid auto-rows-fr grid-cols-1 gap-3 sm:grid-cols-2"
+              className="pointer-events-none invisible col-start-1 row-start-1 grid auto-rows-fr grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
             >
               {SIZING_TEMPLATES.map((template) => (
                 <TemplateCardContent key={template.id} template={template} />
@@ -102,7 +104,7 @@ type TemplateGridProps = {
 
 function TemplateGrid({ templates, onSelectTemplate }: TemplateGridProps) {
   return (
-    <div className="grid auto-rows-fr grid-cols-1 gap-3 sm:grid-cols-2">
+    <div className="grid auto-rows-fr grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {templates.map((template) => (
         <TemplateCard
           key={template.id}
@@ -150,7 +152,7 @@ function TemplateCardContent({
           aria-hidden="true"
           className={cn(
             styles.preview,
-            "flex h-24 items-center justify-center overflow-hidden rounded-md px-3",
+            "flex h-20 items-center justify-center overflow-hidden rounded-md px-3",
           )}
         >
           <TemplatePreview preview={template.preview} />
@@ -189,13 +191,19 @@ function TemplatePreview({
     switch (preview.provider) {
       case "aws":
         return <AwsColorLogo />;
+      case "openai":
+        return <SiOpenai size="xl" aria-hidden />;
+      case "lakera":
+        return <LakeraMark size="xl" aria-hidden />;
+      case "decision_model":
+        return <Split size="xl" aria-hidden />;
     }
   }
   return (
     <span className="bg-popover/95 border-border/60 flex max-w-full min-w-0 items-center gap-1 rounded-md border px-2.5 py-1 font-mono text-xs shadow-2xs">
       <span className="text-muted-foreground shrink-0">{preview.label}:</span>
       <span
-        className="text-foreground truncate font-medium"
+        className="text-foreground truncate font-bold"
         title={preview.value}
       >
         {preview.value}

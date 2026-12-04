@@ -12,8 +12,8 @@ use crate::{
     capture::{ExecutionCapture, GatewayRejection, RequestInput},
     config::{GatewayConfig, RequestLimits},
     correlation::RequestCorrelation,
-    cpu::{CpuJob, CpuWork},
-    guardrails::Finding,
+    cpu::{CpuClass, CpuJob, CpuWork},
+    guardrails::{Finding, Guardrail},
     http::ParsedRequest,
     observability::ErrorOrigin,
     providers::{
@@ -311,11 +311,12 @@ impl InferenceService {
     pub(crate) async fn run_cpu<T: Send + 'static>(
         &self,
         job: CpuJob,
+        class: CpuClass,
         input_bytes: usize,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, ResolutionError> {
         self.cpu
-            .run(job, input_bytes, work)
+            .run(job, class, input_bytes, work)
             .await
             .ok_or(ResolutionError::Busy)
     }
@@ -501,8 +502,13 @@ impl InferenceService {
         let Some(telemetry) = &self.telemetry else {
             return;
         };
-        let Some((input, _reservation)) =
-            RequestInput::parse_on_cpu(&self.cpu, request.body().clone(), reservation).await
+        let Some((input, _reservation)) = RequestInput::parse_on_cpu(
+            &self.cpu,
+            CpuClass::for_context(context),
+            request.body().clone(),
+            reservation,
+        )
+        .await
         else {
             return;
         };
@@ -596,6 +602,8 @@ impl InferenceService {
 }
 
 /// Records the refused request as a generation, like one the provider answered.
+/// Suppresses raw input when an active input-rewriting guardrail applies, since
+/// refused requests do not run or complete input redaction.
 fn record_rejection(
     telemetry: &crate::telemetry::Telemetry,
     context: &ResolvedRequestContext,
@@ -610,5 +618,12 @@ fn record_rejection(
     capture.deliver_to(telemetry.clone(), context, headers, correlation);
     capture.set_provider_model(context.connection().provider_model());
     capture.record_guardrails(guardrails);
+    if context
+        .guardrails()
+        .iter()
+        .any(Guardrail::is_input_rewriting)
+    {
+        capture.suppress_input();
+    }
     capture.reject(rejection);
 }

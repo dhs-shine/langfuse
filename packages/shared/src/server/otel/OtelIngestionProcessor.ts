@@ -43,11 +43,15 @@ import {
 import { env } from "../../env";
 import { OtelIngestionQueue } from "../redis/otelIngestionQueue";
 import {
-  isValidDateString,
+  readDateString,
   flattenJsonToPathArrays,
   hasUnstorableYear,
 } from "./utils";
-import { convertDateToClickhouseDateTime } from "../clickhouse/client";
+import { stringDateTime } from "../ingestion/types";
+import {
+  CLICKHOUSE_DATETIME_STRING,
+  convertDateToClickhouseDateTime,
+} from "../clickhouse/client";
 import { isNullOrUndefined } from "../../utils/isNullOrUndefined";
 import { defineOwnValue } from "../../utils/objects";
 
@@ -404,7 +408,6 @@ export class OtelIngestionProcessor {
               validKey: true,
               scope: {
                 projectId: this.projectId,
-                accessLevel: "project" as const,
                 orgId: this.orgId,
               },
             },
@@ -453,9 +456,11 @@ export class OtelIngestionProcessor {
                 const spanAttributes = this.extractSpanAttributes(span);
                 const traceId = this.parseId(span.traceId);
                 const spanId = this.parseId(span.spanId);
-                const parentSpanId = span?.parentSpanId
-                  ? this.parseId(span.parentSpanId)
-                  : null;
+                // An id that decodes to nothing, such as an empty byte array,
+                // means the span has no parent.
+                const parentSpanId =
+                  (span?.parentSpanId ? this.parseId(span.parentSpanId) : "") ||
+                  null;
                 const timestamps = OtelIngestionProcessor.resolveSpanTimestamps(
                   {
                     startTimeUnixNano: span.startTimeUnixNano,
@@ -522,9 +527,9 @@ export class OtelIngestionProcessor {
                 const serviceName = resourceAttributes?.["service.name"] as
                   | string
                   | undefined;
-                const serviceVersion = resourceAttributes?.[
-                  "service.version"
-                ] as string | undefined;
+                const serviceVersion = (this.coerceScalarAttributeToString(
+                  resourceAttributes?.["service.version"],
+                ) ?? undefined) as string | undefined;
                 const telemetrySdkLanguage = resourceAttributes?.[
                   "telemetry.sdk.language"
                 ] as string | undefined;
@@ -650,10 +655,10 @@ export class OtelIngestionProcessor {
                     spanAttributes,
                     resourceAttributes,
                   ),
-                  version:
-                    spanAttributes?.[LangfuseOtelSpanAttributes.VERSION] ??
-                    resourceAttributes?.["service.version"] ??
-                    null,
+                  version: this.extractVersion(
+                    spanAttributes,
+                    resourceAttributes,
+                  ),
 
                   startTimeISO,
                   endTimeISO,
@@ -1160,10 +1165,9 @@ export class OtelIngestionProcessor {
             attributes: scopeAttributes,
           },
         } as Record<string, string | Record<string, string | number>>,
-        version:
-          (attributes?.[LangfuseOtelSpanAttributes.VERSION] as string) ??
-          resourceAttributes?.["service.version"] ??
-          null,
+        version: this.extractVersion(attributes, resourceAttributes) as
+          | string
+          | null,
         release:
           (attributes?.[LangfuseOtelSpanAttributes.RELEASE] as string) ??
           resourceAttributes?.[LangfuseOtelSpanAttributes.RELEASE] ??
@@ -1208,10 +1212,9 @@ export class OtelIngestionProcessor {
             attributes: scopeAttributes,
           },
         } as Record<string, string | Record<string, string | number>>,
-        version:
-          (attributes?.[LangfuseOtelSpanAttributes.VERSION] as string) ??
-          resourceAttributes?.["service.version"] ??
-          null,
+        version: this.extractVersion(attributes, resourceAttributes) as
+          | string
+          | null,
         release:
           (attributes?.[LangfuseOtelSpanAttributes.RELEASE] as string) ??
           resourceAttributes?.[LangfuseOtelSpanAttributes.RELEASE] ??
@@ -1351,9 +1354,8 @@ export class OtelIngestionProcessor {
       startTime: startTimeISO,
       endTime: endTimeISO,
       environment: this.extractEnvironment(attributes, resourceAttributes),
-      completionStartTime: this.extractCompletionStartTime(
-        attributes,
-        startTimeISO,
+      completionStartTime: OtelIngestionProcessor.toIsoDateTime(
+        this.extractCompletionStartTime(attributes, startTimeISO),
       ),
       metadata: normalizedToolMetadata.metadata,
       level,
@@ -1361,10 +1363,7 @@ export class OtelIngestionProcessor {
         attributes[LangfuseOtelSpanAttributes.OBSERVATION_STATUS_MESSAGE] ??
         span.status?.message ??
         null,
-      version:
-        attributes[LangfuseOtelSpanAttributes.VERSION] ??
-        resourceAttributes?.["service.version"] ??
-        null,
+      version: this.extractVersion(attributes, resourceAttributes),
       modelParameters: this.extractModelParameters(
         attributes,
         instrumentationScopeName,
@@ -3122,9 +3121,23 @@ export class OtelIngestionProcessor {
           totalTokens: total,
         } = usage;
 
+        // OpenAI-compatible plugins count thoughts inside outputTokens, Gemini
+        // plugins beside them. A total that differs from input + output shows
+        // the latter; without all three counts, output is read as inclusive.
+        const thoughtsCountedApart =
+          typeof input === "number" &&
+          typeof output === "number" &&
+          typeof total === "number" &&
+          total !== 0 &&
+          input + output !== total;
+
         const usageDetails: Record<string, number> = {};
         if (input) usageDetails.input = input;
-        if (output) usageDetails.output = Math.max(output - (thoughts ?? 0), 0);
+        if (output)
+          usageDetails.output = Math.max(
+            output - (thoughtsCountedApart ? 0 : (thoughts ?? 0)),
+            0,
+          );
         if (total) usageDetails.total = total;
         if (thoughts) usageDetails.output_reasoning = thoughts;
 
@@ -3164,6 +3177,7 @@ export class OtelIngestionProcessor {
         };
 
         const providerMetadata = attributes["ai.response.providerMetadata"];
+        let inputExcludesCacheTokens = false;
 
         // Try reading token details from ai.usage
         if (
@@ -3218,6 +3232,12 @@ export class OtelIngestionProcessor {
               string,
               unknown
             >;
+
+            // Anthropic's own input_tokens leaves cache reads and writes out,
+            // so a reported input equal to it has no cache tokens to subtract.
+            inputExcludesCacheTokens =
+              typeof anthropicMetadata["input_tokens"] === "number" &&
+              anthropicMetadata["input_tokens"] === usageDetails["input"];
 
             if (isNullOrUndefined(usageDetails["input_cache_creation"])) {
               usageDetails["input_cache_creation"] = (
@@ -3302,12 +3322,14 @@ export class OtelIngestionProcessor {
 
         // Subtract cached token count from total input and output
         usageDetails["input"] = Math.max(
-          (usageDetails["input"] ?? 0) -
-            (usageDetails["input_cached_tokens"] ?? 0) -
-            (usageDetails["input_cache_creation"] ?? 0) -
-            (usageDetails["input_cache_creation_5m"] ?? 0) -
-            (usageDetails["input_cache_creation_1h"] ?? 0) -
-            (usageDetails["input_cache_read"] ?? 0),
+          inputExcludesCacheTokens
+            ? (usageDetails["input"] ?? 0)
+            : (usageDetails["input"] ?? 0) -
+                (usageDetails["input_cached_tokens"] ?? 0) -
+                (usageDetails["input_cache_creation"] ?? 0) -
+                (usageDetails["input_cache_creation_5m"] ?? 0) -
+                (usageDetails["input_cache_creation_1h"] ?? 0) -
+                (usageDetails["input_cache_read"] ?? 0),
           0,
         );
 
@@ -3599,20 +3621,10 @@ export class OtelIngestionProcessor {
     attributes: Record<string, unknown>,
     startTimeISO?: string,
   ): string | null {
-    try {
-      const value = attributes[
-        LangfuseOtelSpanAttributes.OBSERVATION_COMPLETION_START_TIME
-      ] as any;
-
-      if (isValidDateString(value)) return value;
-
-      // Older SDKs have double stringified timestamps that need JSON parsing
-      // "\"2025-10-01T08:45:26.112648Z\""
-      const parsed = JSON.parse(value);
-      if (isValidDateString(parsed)) return parsed;
-    } catch {
-      // Fallthrough
-    }
+    const reported = OtelIngestionProcessor.readCompletionStartTime(
+      attributes[LangfuseOtelSpanAttributes.OBSERVATION_COMPLETION_START_TIME],
+    );
+    if (reported) return reported;
 
     // Vercel AI SDK: <= v6 reports milliseconds, v7 reports the GenAI
     // semconv metric name in seconds.
@@ -3637,6 +3649,40 @@ export class OtelIngestionProcessor {
     }
 
     return null;
+  }
+
+  /**
+   * The reported completion start time as written, or null when the attribute
+   * holds no date string.
+   */
+  private static readCompletionStartTime(value: unknown): string | null {
+    // Older SDKs JSON-encode the timestamp: "\"2025-10-01T08:45:26.112648Z\""
+    if (typeof value === "string" && value.startsWith('"')) {
+      try {
+        return readDateString(JSON.parse(value));
+      } catch {
+        return null;
+      }
+    }
+    return readDateString(value);
+  }
+
+  /**
+   * A date string as the ISO date-time the legacy ingestion schema requires,
+   * naming the instant the events table stores for the same text. That table
+   * takes text shaped like a ClickHouse datetime ("2025-10-01 08:45:26") as
+   * written, so it is UTC unless it carries an offset; `Date` reads the rest.
+   */
+  private static toIsoDateTime(value: string | null): string | null {
+    if (value === null || stringDateTime.safeParse(value).success) return value;
+
+    if (CLICKHOUSE_DATETIME_STRING.test(value)) {
+      const withSeparator = value.replace(" ", "T");
+      for (const candidate of [withSeparator, `${withSeparator}Z`]) {
+        if (stringDateTime.safeParse(candidate).success) return candidate;
+      }
+    }
+    return new Date(value).toISOString();
   }
 
   private extractTags(
@@ -4004,14 +4050,41 @@ export class OtelIngestionProcessor {
    */
   private parseExperimentItemVersion(value: unknown): string | undefined {
     if (value == null || value === "") return undefined;
-    const stringValue = String(value);
-    if (isValidDateString(stringValue)) {
-      return convertDateToClickhouseDateTime(new Date(stringValue));
+    const dateString = readDateString(value);
+    if (dateString) {
+      return convertDateToClickhouseDateTime(new Date(dateString));
     }
     logger.warn(
       "OTEL invalid experiment item version, dropping. Expected timestamp.",
     );
     return undefined;
+  }
+
+  /**
+   * Coerces non-null scalar OTLP attribute values to strings while leaving
+   * nullish values null and non-scalar values unchanged.
+   */
+  private coerceScalarAttributeToString(value: unknown): unknown {
+    if (value == null) return null;
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean" ||
+      typeof value === "bigint"
+    ) {
+      return String(value);
+    }
+    return value;
+  }
+
+  private extractVersion(
+    attributes: Record<string, unknown>,
+    resourceAttributes: Record<string, unknown>,
+  ): unknown {
+    return this.coerceScalarAttributeToString(
+      attributes?.[LangfuseOtelSpanAttributes.VERSION] ??
+        resourceAttributes?.["service.version"],
+    );
   }
 
   /**

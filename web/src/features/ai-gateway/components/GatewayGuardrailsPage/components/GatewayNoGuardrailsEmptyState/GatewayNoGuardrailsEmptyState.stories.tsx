@@ -24,8 +24,15 @@ export const SelectsTemplate = meta.story({
       throw new Error("Expected manage mode");
     }
 
-    await userEvent.click(canvas.getByRole("button", { name: /PII/ }));
+    await userEvent.click(canvas.getByRole("button", { name: /^PII/ }));
     await expect(args.onSelectTemplate).toHaveBeenCalledWith("pii");
+
+    await userEvent.click(
+      canvas.getByRole("button", { name: /Prompt injection/ }),
+    );
+    await expect(args.onSelectTemplate).toHaveBeenCalledWith(
+      "prompt_injection",
+    );
 
     await userEvent.click(
       canvas.getByRole("button", { name: /Amazon Bedrock/ }),
